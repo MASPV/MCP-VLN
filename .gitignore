@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+MainLOG/
+Models/*.pt
+Models/*.ts
+Models/*.part
+.idea/
+.env
+Main/runs/
+Ultralytics/
+TestPhoto/
