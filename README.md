@@ -6,18 +6,31 @@
 
 本仓库可单独运行，也可以作为 HUTB MCP 的 Git 子模块。使用 Town10HD 的 AIR 模式，启动时可附加 `--settings "<绝对路径>\settings-vln-camera.json"`，使用 SimpleFlight 和 1280 × 960 相机。请安装与仿真器匹配的 CARLA 客户端。可以设置 `VLN_MODELS_DIR` 指向现有模型目录，`CARLA_CACHE_DIR` 指向可写缓存。权重、密钥、仿真器和飞行记录均不随源码发布。
 
-## 运行环境
+## 安装与检查
 
-在 PowerShell 中进入 `D:\Data\OpenHUTB\MCP-VLN`。专用虚拟环境复用已有的 CarlaAir 客户端、PyTorch CUDA、OpenCV、OpenAI SDK 和 Ultralytics。
+使用 Windows x64、Python 3.10 和 Git。在 VLN 仓库根目录运行。安装脚本在本项目创建隔离的 `.venv`，默认从同级 `hutb/PythonAPI/carla/dist` 安装配套的 HUTB wheel（内含 CARLA 和 AirSim），不会下载仿真器。独立使用时用 `--hutb "实际的仿真器根目录"` 指定位置。需要特定 CUDA 版本时用 `--torch-index-url` 指定对应的 PyTorch 软件源。安装旧版 msgpack 依赖时可能需要 MSVC C++ 构建工具。
 
 ```powershell
-Set-Location 'D:\Data\OpenHUTB\MCP-VLN'
-& 'E:\OpenHUTB\MyPython\python.exe' -m venv --system-site-packages .venv
-& '.\.venv\Scripts\python.exe' -m pip install -r requirements-mcp.txt
-& '.\.venv\Scripts\python.exe' -m pip install 'git+https://github.com/ultralytics/CLIP.git'
+py -3.10 install.py
+py -3.10 install.py --check
 ```
 
-将官方 `yoloe-26s-seg.pt` 放入 `Models`，文本编码器 `mobileclip2_b.ts` 放在权重同目录。也可以用 `--weights` 指定兼容的 YOLOE 文本提示权重。 [YOLOE 官方说明](https://docs.ultralytics.com/models/yoloe/#available-models)
+只用地图直达时，两条命令均可加 `--skip-models`。已有环境可用 `--check --venv "已有环境目录"`。检查会验证包导入、地图文件和模型校验值，不启动仿真器。用 `VLN_CARLA_PORT` 指定非默认 CARLA 端口。多个 MCP 进程应使用同一份 VLN 检出目录，才能共享任务锁和日志。请勿同时用独立 CLI 控制同一架无人机。
+
+### 地图和模型
+
+[地名详图](map_data/Town10HD_澄湾城区地名详图.png) 和 [建筑门牌图](map_data/Town10HD_澄湾城区建筑门牌图.png) 与 [地点目录](map_data/Town10HD.json) 直接随仓库提供。
+
+脚本从 [Ultralytics v8.4.0](https://github.com/ultralytics/assets/releases/tag/v8.4.0) 获取 `yoloe-26s-seg.pt` 和 `mobileclip2_b.ts`，从 [Town10HD v1](https://github.com/MASPV/MCP-VLN/releases/tag/town10hd-v1) 获取可选的 14 类专项权重。总计约 290 MB，默认存入 `Models`。支持 `VLN_MODELS_DIR` 或 `--dir`。已有文件校验通过后跳过，校验失败时保留原文件，显式加 `--repair` 才会在新文件校验成功后替换。
+
+```powershell
+py -3.10 download_models.py
+py -3.10 download_models.py --check
+# 离线导入，路径替换为存放三个文件的目录
+py -3.10 download_models.py --source-dir ".\offline"
+```
+
+仅使用通用模型时给下载和检查命令加 `--no-specialist`，运行任务时加 `--no-specialist`。
 
 ## Town10HD 专项检测
 
@@ -66,14 +79,14 @@ Set-Location 'D:\Data\OpenHUTB\MCP-VLN'
 
 ## MCP
 
-在支持 stdio 的 MCP 客户端里添加一个本地服务。例子以项目虚拟环境为准：
+在支持 stdio 的 MCP 客户端里添加一个本地服务。请将下方 C:/path/to/MCP-VLN 替换为项目绝对路径。
 
 ```json
 {
   "mcpServers": {
     "town10hd-vln": {
-      "command": "D:/Data/OpenHUTB/MCP-VLN/.venv/Scripts/python.exe",
-      "args": ["-X", "utf8", "D:/Data/OpenHUTB/MCP-VLN/Main/mcp_server.py"]
+      "command": "C:/path/to/MCP-VLN/.venv/Scripts/python.exe",
+      "args": ["-X", "utf8", "C:/path/to/MCP-VLN/Main/mcp_server.py"]
     }
   }
 }

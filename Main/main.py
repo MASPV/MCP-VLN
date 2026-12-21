@@ -224,7 +224,7 @@ def main():
     parser.add_argument("--mode", choices=("open", "map_only"), default="open",
                         help="open 为默认模式，map_only 按地图坐标直达")
     parser.add_argument("--instruction")
-    parser.add_argument("--carla-port", type=int, default=2000)
+    parser.add_argument("--carla-port", type=int, default=int(os.getenv("VLN_CARLA_PORT", "2000")))
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--standoff", type=float, help="距视觉目标或地图点的悬停距离（米）")
     parser.add_argument("--target", choices=("pier", "court", "fountain"),

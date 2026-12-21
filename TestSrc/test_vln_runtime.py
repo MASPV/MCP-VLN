@@ -26,6 +26,10 @@ from runlog import RUNS, new_run_id, run_logging, run_path
 from vision import Vision, range_to_mask
 
 
+def setUpModule():
+    RUNS.mkdir(exist_ok=True)
+
+
 class RunTests(unittest.TestCase):
     def test_log_routing_and_run_id(self):
         self.assertEqual(run_path(new_run_id()).parent.name, "MainLOG")

@@ -2,19 +2,77 @@
 
 import json
 import math
+import os
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import sys
 from threading import Lock
 if __package__:
+    from . import runlog
     from .language import MIN_STANDOFF_M
     from .runlog import new_run_id, run_path, save_json
 else:
+    import runlog
     from language import MIN_STANDOFF_M
     from runlog import new_run_id, run_path, save_json
 
 
 ROOT = Path(__file__).resolve().parent
+
+
+class ControlBusy(ValueError):
+    """Another controller owns the shared simulator."""
+
+
+@contextmanager
+def dispatch_lock():
+    """Serialize launches and manual operations in processes using this checkout."""
+    runlog.RUNS.mkdir(parents=True, exist_ok=True)
+    with (runlog.RUNS / ".dispatch.lock").open("a+b") as f:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
+            raise ControlBusy("模拟器正在切换或无人机正在执行其他操作，请稍后重试。") from exc
+        yield
+
+
+def worker_alive(pid):
+    if os.name == "nt":
+        import _winapi
+        try:
+            handle = _winapi.OpenProcess(0x100000, False, pid)
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        try:
+            return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+        finally:
+            _winapi.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def shared_id():
+    try:
+        info = json.loads((runlog.RUNS / ".current.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    task_id = info["task_id"]
+    run_path(task_id)  # validate before using a record written by another process
+    return task_id if worker_alive(info["pid"]) else None
 
 
 class Tasks:
@@ -45,9 +103,10 @@ class Tasks:
             raise ValueError("地图直达需要启用地图目录，且不使用视觉测试类别 target_profile。")
         if standoff_m is not None and (not math.isfinite(standoff_m) or standoff_m < MIN_STANDOFF_M):
             raise ValueError(f"悬停距离须至少为 {MIN_STANDOFF_M:g} 米。")
-        with self.lock:
-            if self.active is not None and self.active[1].poll() is None:
-                return {"accepted": False, "active_task_id": self.active[0], "reason": "vehicle_busy"}
+        with dispatch_lock(), self.lock:
+            owner = self.active[0] if self.active and self.active[1].poll() is None else shared_id()
+            if owner:
+                return {"accepted": False, "active_task_id": owner, "reason": "vehicle_busy"}
             run_id = new_run_id()
             directory = run_path(run_id)
             directory.mkdir(parents=True, exist_ok=False)
@@ -76,6 +135,11 @@ class Tasks:
                 save_json(directory / "result.json", {"status": "error", "message": "无法启动任务进程。"})
                 raise
             self.active = run_id, worker
+            try:
+                save_json(runlog.RUNS / ".current.json", {"task_id": run_id, "pid": worker.pid})
+            except OSError:
+                (directory / "cancel.request").touch()
+                raise
             return {"accepted": True, "task_id": run_id, "phase": "queued"}
 
     def status(self, task_id):
