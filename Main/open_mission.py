@@ -385,10 +385,18 @@ def run_open(args, approach, *, map_only=False):
         if flight is not None and flight.in_control:
             try:
                 if report.get("status") != "arrived":
+                    progress("stopping")
                     flight.client.cancelLastTask(vehicle_name=VEHICLE)
                     flight.brake(update_preview=False)
                 flight.hover()
+                if report.get("status") != "arrived":
+                    flight.wait_stable(update_preview=False)
+                    report["hover_stable"] = True
+                    if report.get("status") == "cancelled":
+                        report["message"] = "已取消导航，无人机已稳定悬停。"
                 report["final_position_ned_m"] = flight.position().tolist()
+            except NavigationStopped as error:
+                report.update(status=error.status, message=str(error), hover_stable=False)
             except Exception as error:
                 report["hover_error"] = str(error)
                 report.update(status="error", message="无法确认任务结束后的悬停。")

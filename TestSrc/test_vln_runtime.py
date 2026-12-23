@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import cv2
@@ -18,7 +18,7 @@ MAIN = Path(__file__).resolve().parents[1] / "Main"
 sys.path.insert(0, str(MAIN))
 
 from camera import Detection, LandmarkDetector
-from flight import NavigationStopped
+from flight import Flight, NavigationStopped
 from map_places import find_map_place, load_map_place
 from open_mission import follow_plan, is_map_destination, map_standoff, plan_map_destination, run_open, select_map_prior
 from open_target import CandidateReview, Target, load_target, local_evidence
@@ -28,6 +28,70 @@ from vision import Vision, range_to_mask
 
 def setUpModule():
     RUNS.mkdir(exist_ok=True)
+
+
+class FlightSafetyTests(unittest.TestCase):
+    def setUp(self):
+        f = self.flight = Flight.__new__(Flight)
+        f.origin = np.zeros(3)
+        f.world = Mock()
+        f.world.cast_ray.return_value = []
+        f.client = Mock()
+        f.client.isApiControlEnabled.return_value = True
+        f.position = Mock(return_value=np.zeros(3))
+        f.check_collision = Mock()
+        f.update = Mock(return_value=None)
+        kinematics = SimpleNamespace(linear_velocity=airsim.Vector3r(), angular_velocity=airsim.Vector3r())
+        self.state = SimpleNamespace(landed_state=airsim.LandedState.Flying, kinematics_estimated=kinematics)
+        f.client.getMultirotorState.return_value = self.state
+
+    def test_cancel_during_takeoff_waits_for_hover(self):
+        f = self.flight
+        self.state.landed_state = airsim.LandedState.Landed
+
+        def airborne():
+            self.state.landed_state = airsim.LandedState.Flying
+            f.update.side_effect = NavigationStopped("cancelled", "cancel")
+
+        f.client.takeoffAsync.return_value.attach_callback.side_effect = AssertionError("interruptible takeoff")
+        f.client.takeoffAsync.return_value.get.side_effect = airborne
+        with self.assertRaisesRegex(NavigationStopped, "cancel"):
+            f.acquire()
+        f.client.hoverAsync.assert_called_once()
+        f.client.cancelLastTask.assert_not_called()
+
+    def test_resume_keeps_existing_hover_control(self):
+        f = self.flight
+        f.acquire()
+        f.client.enableApiControl.assert_not_called()
+        f.client.takeoffAsync.assert_not_called()
+        f.client.hoverAsync.assert_called_once()
+
+    def test_overhead_obstacle_prevents_arm(self):
+        f = self.flight
+        self.state.landed_state = airsim.LandedState.Landed
+        f.world.cast_ray.return_value = [object()]
+        with self.assertRaises(NavigationStopped):
+            f.acquire()
+        f.client.armDisarm.assert_not_called()
+
+    def test_airborne_but_too_close_to_roof(self):
+        f = self.flight
+        f.world.cast_ray.return_value = [object()]
+        with self.assertRaises(NavigationStopped) as error:
+            f.acquire()
+        self.assertEqual(error.exception.status, "insufficient_clearance")
+        f.client.moveToPositionAsync.assert_not_called()
+
+    def test_cleanup_waits_for_continuous_stability_without_rechecking_cancel(self):
+        f = self.flight
+        f.update.side_effect = NavigationStopped("cancelled", "cancel")
+        self.state.kinematics_estimated.angular_velocity = airsim.Vector3r(0, 0, 1)
+        with patch("flight.monotonic", side_effect=[0, 1, 5]), patch("flight.sleep"):
+            with self.assertRaises(NavigationStopped) as error:
+                f.wait_stable(update_preview=False)
+        self.assertEqual(error.exception.status, "hover_unstable")
+        f.update.assert_not_called()
 
 
 class RunTests(unittest.TestCase):

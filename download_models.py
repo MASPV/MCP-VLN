@@ -61,6 +61,13 @@ def main():
     parser.add_argument("--repair", action="store_true", help="Replace damaged files after verification")
     parser.add_argument("--no-specialist", action="store_true")
     args = parser.parse_args()
+    if not args.check:
+        print(
+            "Visual models: MobileCLIP2-B is for non-commercial research only "
+            "under Apple's model terms. See THIRD_PARTY_NOTICES.md for Apple and "
+            "Ultralytics terms. For map-only use: install.py --skip-models",
+            flush=True,
+        )
     failed = False
     for name in MODELS:
         if name == SPECIALIST and args.no_specialist:

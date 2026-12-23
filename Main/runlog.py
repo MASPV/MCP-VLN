@@ -1,9 +1,11 @@
 """Run directories and logs shared by the CLI and MCP server."""
 
 import json
+import os
 import re
 import sys
-import os
+import subprocess
+from time import monotonic, sleep
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
@@ -61,23 +63,113 @@ def run_logging(directory):
             yield
 
 
+# All local entry points control the same 127.0.0.1:41451 SimpleFlight.
+# Never use the checkout or log directory as the vehicle identity.
+CONTROL_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache") / "OpenHUTB" / "SimpleFlight-41451"
+
+
+class ControlBusy(ValueError):
+    """Another controller owns the simulator or is handing off to a worker."""
+
+
+def read_record(path):
+    """Only accept complete JSON objects. Keep damaged files for diagnostics."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def process_started(pid):
+    """Identity survives a supervisor restart, but not OS reuse of a PID."""
+    if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+        return None
+    try:
+        if os.name == "nt":
+            import _winapi
+            import ctypes
+            from ctypes import wintypes
+
+            handle = _winapi.OpenProcess(0x100000 | 0x1000, False, pid)
+            try:
+                if _winapi.WaitForSingleObject(handle, 0) != _winapi.WAIT_TIMEOUT:
+                    return None
+                times = [wintypes.FILETIME() for _ in range(4)]
+                if ctypes.windll.kernel32.GetProcessTimes(
+                        wintypes.HANDLE(handle), *(ctypes.byref(t) for t in times)):
+                    return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+                return None
+            finally:
+                _winapi.CloseHandle(handle)
+        if sys.platform.startswith("linux"):
+            # Field 22, after the parenthesised command (which may contain spaces).
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+            return None if fields[0] == b"Z" else boot + ":" + fields[19].decode()
+        return subprocess.check_output(["ps", "-o", "lstart=", "-p", str(pid)],
+                                       text=True, stderr=subprocess.DEVNULL).strip() or None
+    except (OSError, ValueError, IndexError):
+        return None
+    except subprocess.CalledProcessError:
+        return None
+
+
+def worker_record(task_id, pid):
+    return {"task_id": task_id, "pid": pid, "started": process_started(pid),
+            "runs": str(RUNS.resolve())}
+
+
+def live_record(record):
+    try:
+        run_path(record["task_id"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return bool(record.get("started") and record["started"] == process_started(record.get("pid")))
+
+
 @contextmanager
-def flight_lock():
-    """Prevent two CLI or MCP workers from controlling the same local vehicle."""
-    RUNS.mkdir(parents=True, exist_ok=True)
-    with (RUNS / ".flight.lock").open("a+b") as file:
-        file.seek(0, os.SEEK_END)
-        if file.tell() == 0:
-            file.write(b"0")
-            file.flush()
+def flight_lock(run_id=None):
+    """Exclusive CLI, worker and manual control, including the process startup gap."""
+    CONTROL_DIR.mkdir(parents=True, exist_ok=True)
+    with (CONTROL_DIR / "control.lock").open("a+b") as file:
         file.seek(0)
+        deadline = monotonic() + 2
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except (BlockingIOError, PermissionError) as exc:
+                # A worker may reach the lock while its parent writes metadata.
+                if not run_id or monotonic() >= deadline:
+                    raise ControlBusy("无人机或模拟器正在执行其他操作，请稍后重试。") from exc
+                sleep(.02)
+
+        pending = CONTROL_DIR / "pending.json"
+        reservation = read_record(pending)
+        # Windows virtualenv python.exe proxies a second interpreter.
+        mine = (run_id is not None and reservation.get("task_id") == run_id
+                and reservation.get("pid") in (os.getpid(), os.getppid())
+                and reservation.get("runs") == str(RUNS.resolve()))
+        if live_record(reservation):
+            if not mine:
+                raise ControlBusy("导航进程正在启动，请稍后重试。")
+        elif run_id is not None:
+            raise ControlBusy("导航启动记录失效，已阻止过期任务起飞。")
+        pending.unlink(missing_ok=True)
+        if run_id is None:
+            yield
+            return
+        # Keep a second, worker-owned record so a restarted supervisor can
+        # recover even if its own .current.json is missing or corrupt.
+        active = CONTROL_DIR / "active.json"
+        save_json(active, worker_record(run_id, os.getpid()))
         try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise RuntimeError("已有导航任务占用无人机。") from None
-        yield
+            yield
+        finally:
+            active.unlink(missing_ok=True)

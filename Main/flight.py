@@ -20,6 +20,7 @@ HOVER_ANGULAR_LIMIT_RAD_S = math.radians(8)
 HOVER_STABLE_SECONDS = 0.3
 HOVER_SETTLE_TIMEOUT_SECONDS = 4.0
 BRAKE_DURATION_SECONDS = 1.2
+MIN_LAUNCH_CLEARANCE_M = 1.5
 
 
 class NavigationStopped(RuntimeError):
@@ -33,7 +34,7 @@ def airsim_xyz(vector):
 
 
 class Flight:
-    def __init__(self, carla_port):
+    def __init__(self, carla_port, *, rpc_timeout=70):
         try:
             with socket.create_connection((HOST, AIRSIM_PORT), timeout=3):
                 pass
@@ -43,7 +44,7 @@ class Flight:
         carla_client = carla.Client(HOST, carla_port)
         if CARLA_CACHE:
             carla_client.set_files_base_folder(CARLA_CACHE)
-        carla_client.set_timeout(8)
+        carla_client.set_timeout(min(8, rpc_timeout))
         self.world = carla_client.get_world()
         self.map_name = self.world.get_map().name
         if self.map_name.rsplit("/", 1)[-1] != "Town10HD":
@@ -51,7 +52,7 @@ class Flight:
         if self.world.get_settings().synchronous_mode:
             raise RuntimeError("当前为同步模式。请使用 CarlaAir 默认的异步模式运行导航。")
 
-        self.client = airsim.MultirotorClient(HOST, AIRSIM_PORT, timeout_value=70)
+        self.client = airsim.MultirotorClient(HOST, AIRSIM_PORT, timeout_value=rpc_timeout)
         drones = self.world.get_actors().filter("airsim.drone")
         if len(drones) != 1 or VEHICLE not in self.client.listVehicles():
             raise RuntimeError(f"需要在同一 CarlaAir 实例里找到一架 {VEHICLE} 无人机。")
@@ -89,18 +90,43 @@ class Flight:
         if collision.time_stamp > self.collision_stamp:
             raise NavigationStopped("collision", f"检测到碰撞：{collision.object_name}。")
 
+    def check_launch_clearance(self, *, landed):
+        # NED z increases downwards. Start outside the drone body and sample
+        # the landing footprint as well as the centre of the takeoff column.
+        point = self.position()
+        direction = -1 if landed else 1
+        distance = 3.5 if landed else MIN_LAUNCH_CLEARANCE_M
+        for x, y in ((0, 0), (.4, 0), (-.4, 0), (0, .4), (0, -.4)):
+            start = point + (x, y, direction * .3)
+            end = point + (x, y, direction * distance)
+            if self.world.cast_ray(self.carla_point(start), self.carla_point(end)):
+                reason = "起飞上方有障碍" if landed else "无人机距下方障碍物过近"
+                raise NavigationStopped("insufficient_clearance", f"{reason}，请检查净空或重置无人机。")
+
     def acquire(self):
-        self.client.enableApiControl(True, vehicle_name=VEHICLE)
-        self.in_control = True
+        if self.update is not None:
+            self.update()
         state = self.client.getMultirotorState(vehicle_name=VEHICLE)
-        if state.landed_state == airsim.LandedState.Landed:
+        landed = state.landed_state == airsim.LandedState.Landed
+        if landed:
+            self.check_launch_clearance(landed=True)
+        # Re-enabling control mid-hover can reset SimpleFlight's setpoint.
+        if not self.client.isApiControlEnabled(vehicle_name=VEHICLE):
+            self.client.enableApiControl(True, vehicle_name=VEHICLE)
+        self.in_control = True
+        if landed:
             if not self.client.armDisarm(True, vehicle_name=VEHICLE):
                 raise NavigationStopped("arm_failed", "无人机解锁失败。")
-            self.wait(self.client.takeoffAsync(timeout_sec=10, vehicle_name=VEHICLE))
+            # Interrupting SimpleFlight just after lift-off leaves it "Flying"
+            # only centimetres above the roof. Finish the bounded vertical leg.
+            self.client.takeoffAsync(timeout_sec=10, vehicle_name=VEHICLE).get()
             if self.client.getMultirotorState(vehicle_name=VEHICLE).landed_state == airsim.LandedState.Landed:
                 raise NavigationStopped("takeoff_failed", "无人机未能起飞。")
         self.hover()
-        self.check_collision()
+        self.wait_stable(update_preview=False)
+        self.check_launch_clearance(landed=False)
+        if self.update is not None:
+            self.update()
 
     def hover(self):
         self.client.hoverAsync(vehicle_name=VEHICLE).join()
@@ -117,6 +143,10 @@ class Flight:
     def brake_and_settle(self):
         started = monotonic()
         self.brake()
+        self.wait_stable()
+        return self.position(), monotonic() - started
+
+    def wait_stable(self, *, update_preview=True):
         brake_finished = monotonic()
         stable_since = None
         while True:
@@ -129,13 +159,13 @@ class Flight:
                     stable_since = now
                 elif now - stable_since >= HOVER_STABLE_SECONDS:
                     self.check_collision()
-                    return self.position(), now - started
+                    return
             else:
                 stable_since = None
             if now - brake_finished >= HOVER_SETTLE_TIMEOUT_SECONDS:
                 self.check_collision()
                 raise NavigationStopped("hover_unstable", "无人机未能在规定时间内停稳。")
-            if self.update is not None:
+            if update_preview and self.update is not None:
                 self.update()
             sleep(0.05)
 

@@ -267,10 +267,10 @@ def main():
     with run_logging(args.run_dir):
         print(f"任务日志：{args.run_dir}", flush=True)
         try:
-            with flight_lock():
+            with flight_lock(args.run_id):
                 from open_mission import run_open
                 return run_open(args, approach, map_only=args.mode == "map_only")
-        except (OSError, RuntimeError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             print(str(error), flush=True)
             save_json(args.run_dir / "result.json", {"status": "error", "message": str(error)})
             return 1
